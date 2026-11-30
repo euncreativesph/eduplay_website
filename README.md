@@ -2,17 +2,31 @@
 
 A responsive learning game prototype for first- and second-year BSIT students at Our Lady of Fatima University, Valenzuela.
 
-## Open the website
+## Run the website
 
-Open `index.html` in a modern browser, or use **Open with Live Server** in VS Code. No build step or package installation is required.
-
-You can also run this command from the `eduplay` folder and open `http://localhost:8000`:
+EduPlay has a Node.js backend (Express + SQLite) that stores accounts and shared data on a server, so they work across devices.
+It needs **Node.js 22.13 or newer** (it uses the built-in `node:sqlite` module).
 
 ```sh
-python3 -m http.server 8000
+npm install
+npm start          # http://localhost:8000
 ```
 
-Keep the entire `eduplay` folder together when moving or sharing the website. The HTML loads CSS, JavaScript, and images from the adjacent folders.
+- Data is saved in `data/eduplay.db` (created on first run, ignored by git). Back up that file to back up the site.
+- `npm run dev` restarts the server when server files change. `npm test` runs the API tests.
+- Settings (environment variables):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `8000` | Port to listen on |
+| `EDUPLAY_DB` | `data/eduplay.db` | SQLite database file |
+| `EDUPLAY_ADMIN_EMAILS` | (none) | Comma-separated bootstrap admin emails, added to the list in `eduplay-config.js` |
+| `TRUST_PROXY` | (off) | Set to `1` when running behind a proxy or host that terminates HTTPS (Render, Railway, nginx), so session cookies are marked Secure |
+
+**Without the server:** opening `index.html` directly or with Live Server still works, as the original browser-only prototype
+(everything in `localStorage`, nothing shared between devices). `backend.js` detects this automatically.
+
+Keep the entire folder together when moving or sharing the website.
 
 ## Project structure
 
@@ -22,6 +36,10 @@ This folder is the single-file build of EduPlay:
 eduplay_website/
 ├── index.html         All HTML, CSS (<style id="eduplay-…"> blocks), and JavaScript (one inline <script>)
 ├── eduplay-config.js  Site configuration (bootstrap admin emails); loaded before the app script
+├── backend.js         Connects the page to the server (EduStore / EduBackend); falls back to localStorage
+├── server/            Node.js backend: index.js (routes), rules.js (permissions), stores.js, auth.js, db.js
+├── test/              API tests (npm test)
+├── data/              SQLite database, created at runtime (not in git)
 ├── assets/            Supplied logos, mascot, and hardware images
 ├── app.js, *.css      Empty or unused stubs from the older modular layout; index.html does not load them
 └── README.md
@@ -49,9 +67,60 @@ The `~/Downloads/eduplaywebsite` folder is an older modular copy and does not in
 
 PDF import loads PDF.js from jsDelivr on first use and requires internet access. Supported PDFs contain selectable text, numbered multiple-choice questions with A–D choices, and either `Answer: B` after each question or an `Answer Key: 1-B, 2-C` section. Incomplete question/answer sets are skipped. Scanned image PDFs require OCR, which this prototype does not include.
 
-## Browser storage
+## Backend
 
-Accounts, progress, custom questions, messages, friendships, and rooms are stored in browser storage. Passwords are salted and hashed with Web Crypto. Shared interactions operate where the same browser storage is available; cross-device multiplayer and messaging require a connected server. Email delivery and production account recovery are not connected.
+### How it fits together
+
+The app script reads and writes its shared data through `EduStore` (same calls as `localStorage`) instead of `localStorage`.
+When the page is served by the EduPlay server:
+
+1. The server puts the signed-in user's data into the page (`window.EDUPLAY_BOOT`), so the app starts without waiting.
+2. Each write sends only the items that changed (one account, one message, one room...) to `POST /api/sync`, with the
+   version the page started from. The server merges that change into its current copy, so two people editing at once don't
+   overwrite each other, checks it against the rules in `server/rules.js`, and saves everything in one SQLite transaction.
+   If any part is refused, nothing is saved, the page is put back to the server's copy, and a "Not saved: …" toast explains why.
+3. Changes are pushed live to every open page over `GET /api/events` (Server-Sent Events) and delivered to the app as the
+   `storage` events it already listened for, so messages, friend lists, leaderboards, battle lobbies, and class rooms update
+   across devices without refreshing. Re-rendering keeps text you are typing in the focused field.
+
+Only the person's own progress (`eduplay-state` for guests) and the dark-mode flag stay in the browser.
+
+| Store (storage key) | Who can see it | Who can change it |
+| --- | --- | --- |
+| `eduplay-accounts` | Everyone sees names, usernames, year, photos, XP and progress (progress hidden when "Player stats are public" is off). Settings and favorites are private. Admins see everything. | Your own profile, settings, progress, friends, favorites, blocks. On other accounts only links to yourself (mutual friend add/remove). Roles: admins only, and the last admin can't be removed. |
+| `eduplay-direct-messages` | Only the sender and recipient | Send as yourself (not to/from blocked players); recipient marks read/seen and accepts/declines requests. No edits or deletes. Times are set by the server. |
+| `eduplay-classrooms` | Everyone (join by code) | Teachers create rooms; only the host starts/ends/deletes; students only add or update their own player entry. |
+| `eduplay-battle-rooms` | Everyone | Host controls the room; others can only join/leave themselves, accept/decline their invite, and save their own result. Rooms expire after 24 hours. |
+| `eduplay-battle-presence` | Everyone | Only your own entry (server sets the time). Entries expire after 60 seconds. |
+| `eduplay-teacher-topics` | Published topics; drafts only to their owner (and admins) | Teachers, their own topics only |
+| `eduplay-premade-content` | Published items; drafts only to admins | Admins |
+| `eduplay-academic-term` | Everyone | Admins |
+| `eduplay-audit-log` | Admins | Append-only. The server overwrites the actor and time with the real signed-in user, and entries can't be edited or deleted. |
+
+Guests (not signed in) can read the public parts but can't change anything.
+
+### Accounts and sessions
+
+- Sign-up, login, logout, password change, and account deletion go through `/api/auth/*` and `/api/account/*`.
+- Passwords are hashed with scrypt on the server and kept in a separate `credentials` table that is never sent to the browser.
+- Sessions use an HttpOnly, SameSite=Lax cookie (30 days). Only a SHA-256 of the token is stored. Changing your password
+  signs out your other devices; deleting your account signs it out everywhere and removes its messages, rooms, battle
+  entries, friend links, and teacher topics (with audit entries).
+- Login attempts are limited to 10 per 15 minutes per email and network; sign-ups to 20 per hour per network.
+- API writes must be same-origin JSON requests, which blocks cross-site form posts.
+- The server only serves `index.html`, `backend.js`, `eduplay-config.js`, and `assets/`; server code, the database, and
+  `.git` are never served.
+
+### Limitations
+
+- XP, scores, and progress are still calculated in the browser and saved as the player's own data, so a determined player
+  could edit their own score. Making scores cheat-proof would mean moving quiz checking to the server.
+- Hosted class rooms contain their questions and answers, visible to anyone who has the room (as before).
+- Account emails are visible to signed-in players, because the app identifies players by email.
+- Email delivery and password-reset emails are not connected; an admin can't reset a password yet.
+- Accounts made in the old browser-only version are not copied to the server; people sign up again.
+- Live updates and the in-memory cache assume one server process. To run several, the stores would need a shared
+  change feed (for example Postgres LISTEN/NOTIFY or Redis).
 
 ## Guest access
 
@@ -76,14 +145,15 @@ Every account has one role. New accounts start as **Student**.
 Checks run in the data functions (`saveManagedItem`, `setManagedStatus`, `deleteManagedItem`, `changeUserRole`,
 `saveTermSettings`, `createHostedRoom`, question import), not only in the menus. Write checks re-read the role from storage.
 
-**Limitation:** EduPlay has no server. All data, including roles, is in the browser's `localStorage`, so someone with
-browser developer tools can still edit it. Real enforcement requires moving accounts, content, and the audit log to a server
-that checks the role on every request.
+When the site runs on the EduPlay server, these checks are repeated on the server for every request (see **Backend**), using
+the role stored on the server, so editing browser storage doesn't get around them. In browser-only mode (no server) the data
+is in `localStorage` and can be edited with developer tools.
 
 ### Setting up the first admin
 
 1. Add the email to `bootstrapAdminEmails` in `eduplay-config.js`.
-2. Create that account (or log in to it). It becomes Admin only if no Admin exists yet in this browser.
+2. Create that account (or log in to it). It becomes Admin only if no Admin exists yet (on the server, or in this browser in
+   browser-only mode). You can also set `EDUPLAY_ADMIN_EMAILS` instead of editing the file.
 3. Open **Admin → Users & roles** to make teachers and other admins. The last remaining admin cannot be demoted or delete their account.
 
 ## Teacher topics and premade content
@@ -112,7 +182,8 @@ actor (email, name, role), action, affected item, timestamp, and before/after va
 created, profile edited, password changed, role changed, account deleted; teacher topic and premade item created, edited, published,
 unpublished, deleted; semester setup changed; question-bank additions and PDF imports; hosted rooms created, started, and closed.
 Topic, premade, role, and semester changes are saved together with their audit entry: if either cannot be written, neither is saved
-and an error is shown. Entries are kept until browser storage is cleared.
+and an error is shown. On the server, entries are kept in the database and can't be edited or deleted; the Admin view shows
+the newest 5,000.
 
 ## CCS branding
 

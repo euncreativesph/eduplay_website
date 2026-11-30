@@ -1,0 +1,19 @@
+{
+  "name": "eduplay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "EduPlay learning games with a Node + Express + SQLite backend",
+  "type": "module",
+  "main": "server/index.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "express": "^5.3.0"
+  }
+}
