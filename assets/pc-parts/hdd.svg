@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160" role="img" aria-label="hdd"><defs><linearGradient id="hdd-body" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#eef0f3"/><stop offset="1" stop-color="#a9afba"/></linearGradient><linearGradient id="hdd-top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d9dce2"/><stop offset="1" stop-color="#c2c7cf"/></linearGradient></defs>
+<rect x="38" y="10" width="164" height="140" rx="11" fill="url(#hdd-body)" stroke="#858c98" stroke-width="2"/>
+<rect x="50" y="22" width="140" height="116" rx="9" fill="url(#hdd-top)" stroke="#a3a9b4"/>
+<circle cx="120" cy="66" r="38" fill="none" stroke="#aeb3bd" stroke-width="2"/><circle cx="120" cy="66" r="10" fill="#b8bdc6" stroke="#9aa0ab"/><path d="M158 40l-22 22" stroke="#9aa0ab" stroke-width="4" stroke-linecap="round"/><circle cx="160" cy="38" r="5" fill="#9aa0ab"/>
+<rect x="60" y="102" width="120" height="28" rx="4" fill="#5a0a0e"/><text x="120" y="120" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="11" fill="#fff" letter-spacing="1.5">CCS · 1 TB</text>
+<g fill="#8f95a1"><circle cx="46" cy="18" r="3.2"/><circle cx="194" cy="18" r="3.2"/><circle cx="46" cy="142" r="3.2"/><circle cx="194" cy="142" r="3.2"/><circle cx="46" cy="80" r="3.2"/><circle cx="194" cy="80" r="3.2"/></g></svg>

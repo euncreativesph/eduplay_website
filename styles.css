@@ -1,0 +1,17 @@
+/* EduPlay stylesheet entry point. Keep this order to preserve the cascade. */
+
+@import url("./base.css");
+@import url("./dashboard.css");
+@import url("./account.css");
+@import url("./classrooms.css");
+@import url("./interactions.css");
+@import url("./pc-lab.css");
+@import url("./sidebar.css");
+@import url("./messages.css");
+@import url("./leaderboards.css");
+@import url("./battles.css");
+@import url("./profile-menu.css");
+@import url("./responsive.css");
+@import url("./settings.css");
+@import url("./player-actions.css");
+@import url("./branding.css");
