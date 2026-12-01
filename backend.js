@@ -7,9 +7,11 @@
  *
  *   - Served by the EduPlay server (npm start): the data comes from the server. Reads are
  *     answered instantly from a local copy; each write sends only the items that changed
- *     to /api/sync, where the server checks permissions and saves to SQLite. Changes made by
- *     other people arrive live over /api/events and are announced with the same `storage`
- *     events the app already listens to. A rejected write is undone and explained in a toast.
+ *     to /api/sync, where the server checks permissions and saves to the database. Changes made
+ *     by other people are picked up by polling /api/changes (every few seconds while the page is
+ *     in use, less often when idle, not at all while the tab is hidden) and are announced with
+ *     the same `storage` events the app already listens to. A rejected write is undone and
+ *     explained in a toast.
  *   - Opened as a plain file or with Live Server (no server): EduStore falls back to
  *     localStorage and the app works as the original browser-only prototype.
  *
@@ -207,21 +209,49 @@
     }
   };
 
-  /* ---------- live updates ---------- */
-  let events = null;
-  function connect() {
-    if (events) events.close();
-    events = new EventSource('/api/events?since=' + encodeURIComponent(seq));
-    events.addEventListener('patch', event => {
-      const patch = JSON.parse(event.data);
-      Object.keys(patch).forEach(key => applyServer(key, new Map(Object.entries(patch[key])), false, false));
-    });
-    events.addEventListener('snapshot', event => applySnapshot(JSON.parse(event.data)));
-    events.addEventListener('resync', async () => {
-      try { applySnapshot(await (await fetch('/api/state', {credentials: 'same-origin'})).json()); } catch (error) { /* the next reconnect resyncs */ }
-    });
-    events.addEventListener('signed-out', () => { events.close(); location.reload(); });
+  /* ---------- live updates (polling) ---------- */
+  const ACTIVE_MS = 4000, IDLE_MS = 15000, IDLE_AFTER_MS = 60000;
+  let pollTimer = null, polling = false, stopped = false, lastActivity = Date.now();
+  function ownRole() {
+    if (!email) return '';
+    const role = base['eduplay-accounts'].get(email)?.role;
+    return ['student', 'teacher', 'admin'].includes(role) ? role : 'student';
   }
+  function pollSoon(delay) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+    if (stopped || document.hidden) return; // resumes when the tab is shown again
+    pollTimer = setTimeout(poll, delay ?? (Date.now() - lastActivity < IDLE_AFTER_MS ? ACTIVE_MS : IDLE_MS));
+  }
+  async function poll() {
+    if (polling || stopped) return;
+    polling = true;
+    try {
+      const response = await fetch(`/api/changes?since=${encodeURIComponent(seq)}&role=${encodeURIComponent(ownRole())}`, {credentials: 'same-origin', cache: 'no-store'});
+      if (response.ok) {
+        const result = await response.json();
+        if ((result.email ?? null) !== email) { stopped = true; location.reload(); return; } // signed out (or in) elsewhere
+        if (result.full) applySnapshot(result);
+        else {
+          if (result.patch) Object.keys(result.patch).forEach(key => applyServer(key, new Map(Object.entries(result.patch[key])), false, false));
+          seq = result.seq;
+        }
+      }
+    } catch (error) {
+      /* offline for a moment; try again on the next round */
+    } finally {
+      polling = false;
+      pollSoon();
+    }
+  }
+  ['pointerdown', 'keydown', 'touchstart', 'wheel'].forEach(type => window.addEventListener(type, () => {
+    const wasIdle = Date.now() - lastActivity >= IDLE_AFTER_MS;
+    lastActivity = Date.now();
+    if (wasIdle) pollSoon(0);
+  }, {passive: true, capture: true}));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { lastActivity = Date.now(); pollSoon(0); } });
+  function connect() { stopped = false; pollSoon(); }
+  function disconnect() { stopped = true; clearTimeout(pollTimer); }
   function applySnapshot(state) {
     if ((state.email ?? null) !== email) { location.reload(); return; }
     seq = state.seq;
@@ -256,12 +286,12 @@
     async login(details) { const state = await post('/api/auth/login', details); signedIn(state); return state; },
     async google(details) { const state = await post('/api/auth/google', details); signedIn(state); return state; },
     async logout() {
-      if (events) events.close();
+      disconnect();
       try { signedIn(await post('/api/auth/logout')); } catch (error) { location.reload(); }
     },
     changePassword(currentPassword, newPassword) { return post('/api/account/password', {currentPassword, newPassword}); },
     async deleteAccount() {
-      if (events) events.close();
+      disconnect();
       try { signedIn(await post('/api/account/delete')); } catch (error) { connect(); throw error; }
     },
     flush: settled

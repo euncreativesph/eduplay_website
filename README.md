@@ -4,8 +4,9 @@ A responsive learning game prototype for first- and second-year BSIT students at
 
 ## Run the website
 
-EduPlay has a Node.js backend (Express + SQLite) that stores accounts and shared data on a server, so they work across devices.
-It needs **Node.js 22.13 or newer** (it uses the built-in `node:sqlite` module).
+EduPlay has a Node.js backend (Express + SQLite through libSQL) that stores accounts and shared data on a server, so they work
+across devices. It needs **Node.js 20 or newer**. The same code runs locally (data in a file) and on Vercel (data in a hosted
+Turso database); see [Deploy on Vercel](#deploy-on-vercel).
 
 ```sh
 npm install
@@ -19,10 +20,12 @@ npm start          # http://localhost:8000
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `8000` | Port to listen on |
-| `EDUPLAY_DB` | `data/eduplay.db` | SQLite database file |
+| `EDUPLAY_DB` | `data/eduplay.db` | Local SQLite database file |
+| `TURSO_DATABASE_URL` | (none) | Hosted Turso database (`libsql://…`). When set, it is used instead of the local file. Required on Vercel. |
+| `TURSO_AUTH_TOKEN` | (none) | Access token for that Turso database |
 | `EDUPLAY_ADMIN_EMAILS` | (none) | Comma-separated bootstrap admin emails, added to the list in `eduplay-config.js` |
 | `GOOGLE_CLIENT_ID` | (none) | Google OAuth Web client ID for “Sign in with Google”; overrides `googleClientId` in `eduplay-config.js` |
-| `TRUST_PROXY` | (off) | Set to `1` when running behind a proxy or host that terminates HTTPS (Render, Railway, nginx), so session cookies are marked Secure |
+| `TRUST_PROXY` | (off) | Set to `1` when running behind a proxy or host that terminates HTTPS (Render, Railway, nginx), so session cookies are marked Secure. On Vercel this is automatic. |
 
 **Without the server:** opening `index.html` directly or with Live Server still works, as the original browser-only prototype
 (everything in `localStorage`, nothing shared between devices). `backend.js` detects this automatically.
@@ -38,9 +41,12 @@ eduplay_website/
 ├── index.html         All HTML, CSS (<style id="eduplay-…"> blocks), and JavaScript (one inline <script>)
 ├── eduplay-config.js  Site configuration (bootstrap admin emails); loaded before the app script
 ├── backend.js         Connects the page to the server (EduStore / EduBackend); falls back to localStorage
-├── server/            Node.js backend: index.js (routes), rules.js (permissions), stores.js, auth.js, google.js, db.js
+├── server/            Node.js backend: app.js (routes and data), index.js (local runner), rules.js (permissions),
+│                      stores.js, auth.js, google.js, db.js
+├── api/index.js       Vercel entry point: hands requests to server/app.js
+├── vercel.json        Vercel routing: the page and /api/* go to the function; server files are not served
 ├── test/              API tests (npm test)
-├── data/              SQLite database, created at runtime (not in git)
+├── data/              Local SQLite database, created at runtime (not in git)
 ├── assets/            Supplied logos, mascot, and hardware images
 ├── app.js, *.css      Empty or unused stubs from the older modular layout; index.html does not load them
 └── README.md
@@ -78,11 +84,20 @@ When the page is served by the EduPlay server:
 1. The server puts the signed-in user's data into the page (`window.EDUPLAY_BOOT`), so the app starts without waiting.
 2. Each write sends only the items that changed (one account, one message, one room...) to `POST /api/sync`, with the
    version the page started from. The server merges that change into its current copy, so two people editing at once don't
-   overwrite each other, checks it against the rules in `server/rules.js`, and saves everything in one SQLite transaction.
+   overwrite each other, checks it against the rules in `server/rules.js`, and saves everything in one database transaction.
    If any part is refused, nothing is saved, the page is put back to the server's copy, and a "Not saved: …" toast explains why.
-3. Changes are pushed live to every open page over `GET /api/events` (Server-Sent Events) and delivered to the app as the
-   `storage` events it already listened for, so messages, friend lists, leaderboards, battle lobbies, and class rooms update
-   across devices without refreshing. Re-rendering keeps text you are typing in the focused field.
+3. Each open page asks `GET /api/changes?since=<seq>` what changed: every 4 seconds while someone is using it, every 15 seconds
+   after a minute without input, and not at all while the tab is hidden (it checks right away when the tab comes back). The
+   answer contains only the items that changed, as that person may see them, and they reach the app as the `storage` events
+   it already listened for, so messages, friend lists, leaderboards, battle lobbies, and class rooms update across devices
+   without refreshing. Re-rendering keeps text you are typing in the focused field.
+
+**Several server instances (Vercel).** Every change bumps a counter (`seq`) in the database and stamps the changed rows with
+it; deletions leave a short-lived tombstone. Each instance keeps a copy of the data in memory and, at the start of every
+request, loads only the rows newer than the `seq` it has (one small query when nothing changed). Writes run in one database
+write transaction that first catches up, then checks and saves, so instances never overwrite each other. Login and sign-up
+limits are stored in the database so they apply across instances. Housekeeping (expired presence, day-old battle rooms,
+expired sessions, old tombstones) runs as part of a normal write at most once a minute.
 
 Only the person's own progress (`eduplay-state` for guests) and the dark-mode flag stay in the browser.
 
@@ -108,7 +123,8 @@ Guests (not signed in) can read the public parts but can't change anything.
 - Sessions use an HttpOnly, SameSite=Lax cookie (30 days). Only a SHA-256 of the token is stored. Changing your password
   signs out your other devices; deleting your account signs it out everywhere and removes its messages, rooms, battle
   entries, friend links, and teacher topics (with audit entries).
-- Login attempts are limited to 10 per 15 minutes per email and network; sign-ups to 20 per hour per network.
+- Login attempts are limited to 10 per 15 minutes per email and network; sign-ups to 20 per hour per network. The counters
+  are kept in the database (`rate_limits`), so they hold across server instances.
 - API writes must be same-origin JSON requests, which blocks cross-site form posts.
 - The server only serves `index.html`, `backend.js`, `eduplay-config.js`, and `assets/`; server code, the database, and
   `.git` are never served.
@@ -140,8 +156,32 @@ How it works:
 - Account emails are visible to signed-in players, because the app identifies players by email.
 - Email delivery and password-reset emails are not connected; an admin can't reset a password yet.
 - Accounts made in the old browser-only version are not copied to the server; people sign up again.
-- Live updates and the in-memory cache assume one server process. To run several, the stores would need a shared
-  change feed (for example Postgres LISTEN/NOTIFY or Redis).
+- Updates from other people arrive within a few seconds (polling), not instantly.
+- On Vercel's free (Hobby) plan, function calls are limited per month. Each open, active page makes about 15 polls and 4
+  presence updates a minute, plus one call per change; hidden tabs make none. That suits a class or two; a whole school
+  would need a paid plan or a longer polling interval (`ACTIVE_MS` / `IDLE_MS` in `backend.js`).
+- Every request reads the whole shared data set into memory on a cold start. That is fine for thousands of accounts, but
+  very large deployments would want per-request queries instead.
+
+## Deploy on Vercel
+
+Vercel runs `api/index.js` as a serverless function for the page and `/api/*`, and serves `backend.js`, `eduplay-config.js`,
+and `assets/` as static files (see `vercel.json`). Vercel functions have no lasting disk, so the data goes in a hosted
+**Turso** database (SQLite-compatible, free plan available).
+
+1. **Create the database.** In the Vercel dashboard, open the project → **Storage** → **Create Database** → choose
+   **Turso** (Marketplace) and connect it to this project. This adds `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` to the
+   project's environment variables. (Or create one at [turso.tech](https://turso.tech) and add those two variables yourself
+   under **Settings → Environment Variables**.) The tables are created automatically on the first request.
+2. **Optional variables:** `EDUPLAY_ADMIN_EMAILS` for the first admin, and `GOOGLE_CLIENT_ID` if it isn't in `eduplay-config.js`.
+3. **Redeploy** (Deployments → ⋯ → Redeploy) so the new variables are picked up.
+4. **Google sign-in:** in Google Cloud Console add `https://<your-site>.vercel.app` to the OAuth client's
+   **Authorized JavaScript origins**.
+
+Until the database is connected, the deployed site still works in browser-only mode (as when `index.html` is opened
+directly), and the API answers 503.
+
+To try the Vercel setup locally against Turso: `TURSO_DATABASE_URL=… TURSO_AUTH_TOKEN=… npm start`.
 
 ## Guest access
 

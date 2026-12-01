@@ -50,27 +50,3 @@ export function parseCookies(header) {
   });
   return cookies;
 }
-
-/* Small in-memory limiter for login attempts: `limit` tries per key per window. */
-export function createRateLimiter({limit, windowMs}) {
-  const hits = new Map();
-  setInterval(() => {
-    const now = Date.now();
-    for (const [key, entry] of hits) if (entry.resetAt <= now) hits.delete(key);
-  }, windowMs).unref();
-  return {
-    tooMany(key) {
-      const now = Date.now();
-      const entry = hits.get(key);
-      if (!entry || entry.resetAt <= now) return false;
-      return entry.count >= limit;
-    },
-    record(key) {
-      const now = Date.now();
-      const entry = hits.get(key);
-      if (!entry || entry.resetAt <= now) hits.set(key, {count: 1, resetAt: now + windowMs});
-      else entry.count++;
-    },
-    clear(key) { hits.delete(key); }
-  };
-}
