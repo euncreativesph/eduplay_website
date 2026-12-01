@@ -254,6 +254,7 @@
     get email() { return email; },
     async signup(details) { const state = await post('/api/auth/signup', details); signedIn(state); return state; },
     async login(details) { const state = await post('/api/auth/login', details); signedIn(state); return state; },
+    async google(details) { const state = await post('/api/auth/google', details); signedIn(state); return state; },
     async logout() {
       if (events) events.close();
       try { signedIn(await post('/api/auth/logout')); } catch (error) { location.reload(); }

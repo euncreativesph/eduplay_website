@@ -34,6 +34,10 @@ export function isBlocked(accounts, a, b) {
   return list(accounts.get(a)?.blocked).includes(b) || list(accounts.get(b)?.blocked).includes(a);
 }
 
+/* Student numbers: 5 to 20 characters of digits and dashes. Compared on digits only. */
+export const STUDENT_NUMBER = /^\d[\d-]{3,18}\d$/;
+export const studentNumberKey = value => String(value || '').replace(/\D/g, '');
+
 export function normalizeUsername(value) {
   return String(value || '').trim().replace(/^@/, '').toLowerCase();
 }
@@ -53,6 +57,7 @@ function accountRule(id, before, after, ctx) {
 
   if (id === me) {
     if (changed.includes('email') || changed.includes('createdAt')) fail('Your account email and creation date can’t be changed.');
+    if (changed.includes('studentNumber')) fail('Your student number can’t be changed. Ask an admin if it is wrong.');
     if (changed.includes('displayName') && !text(after.displayName, 1, 70)) fail('Use a name with up to 70 characters.');
     if (changed.includes('username')) {
       const handle = normalizeUsername(after.username);

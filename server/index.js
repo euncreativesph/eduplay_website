@@ -7,7 +7,8 @@ import express from 'express';
 import {openDatabase, transaction} from './db.js';
 import {SESSION_COOKIE, SESSION_DAYS, createRateLimiter, hashPassword, hashToken, newSessionToken, parseCookies, verifyAgainstDummy, verifyPassword} from './auth.js';
 import {STORE_KEYS, STORE_KINDS, clone, deepEqual, isPlainObject, merge3, viewEntry, viewStore} from './stores.js';
-import {RULES, RuleError, checkInvariants, normalizeUsername, roleOf} from './rules.js';
+import {verifyGoogleIdToken} from './google.js';
+import {RULES, RuleError, STUDENT_NUMBER, checkInvariants, normalizeUsername, roleOf, studentNumberKey} from './rules.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT || 8000);
@@ -16,19 +17,27 @@ const ACCOUNTS = 'eduplay-accounts', AUDIT = 'eduplay-audit-log';
 const PRESENCE_TTL_MS = 60 * 1000, BATTLE_ROOM_TTL_MS = 24 * 60 * 60 * 1000;
 
 /* ---------------- configuration ---------------- */
-/* Bootstrap admin emails come from eduplay-config.js (shared with the page) plus EDUPLAY_ADMIN_EMAILS. */
-function bootstrapAdminEmails() {
-  const emails = [];
+/* eduplay-config.js is shared with the page. */
+function siteConfig() {
   try {
     const sandbox = {window: {}};
     vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'eduplay-config.js'), 'utf8'), sandbox, {timeout: 100});
-    emails.push(...(sandbox.window.EDUPLAY_CONFIG?.bootstrapAdminEmails || []));
+    return sandbox.window.EDUPLAY_CONFIG || {};
   } catch (error) {
     console.warn('Could not read eduplay-config.js:', error.message);
+    return {};
   }
+}
+
+/* Bootstrap admin emails come from eduplay-config.js plus EDUPLAY_ADMIN_EMAILS. */
+function bootstrapAdminEmails() {
+  const emails = [...(siteConfig().bootstrapAdminEmails || [])];
   emails.push(...String(process.env.EDUPLAY_ADMIN_EMAILS || '').split(','));
   return emails.map(email => String(email).trim().toLowerCase()).filter(Boolean);
 }
+
+/* The Google OAuth client ID: googleClientId in eduplay-config.js, or GOOGLE_CLIENT_ID. Empty turns Google sign-in off. */
+const googleClientId = () => String(process.env.GOOGLE_CLIENT_ID || siteConfig().googleClientId || '').trim();
 
 /* ---------------- data ---------------- */
 const db = openDatabase(DB_FILE);
@@ -245,6 +254,12 @@ const loginLimiter = createRateLimiter({limit: 10, windowMs: 15 * 60 * 1000});
 const signupLimiter = createRateLimiter({limit: 20, windowMs: 60 * 60 * 1000});
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
 
+function studentNumberTaken(studentNumber, exceptEmail) {
+  const key = studentNumberKey(studentNumber);
+  for (const [email, account] of accounts()) if (email !== exceptEmail && account.studentNumber && studentNumberKey(account.studentNumber) === key) return true;
+  return false;
+}
+
 function createUsername(email) {
   const local = email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 20);
   const base = local.length >= 3 ? local : `student${local}`.slice(0, 20);
@@ -254,46 +269,111 @@ function createUsername(email) {
   return candidate;
 }
 
+function checkStudentNumber(studentNumber) {
+  if (!STUDENT_NUMBER.test(studentNumber)) throw new RuleError('Enter your student number (digits and dashes only).', 400);
+}
+
+/* Creates a student account and signs it in. extraSql runs in the same transaction (e.g. saving the password hash). */
+function createAccount(req, res, {name, email, studentNumber, year, method}, extraSql) {
+  if (accounts().has(email)) throw new RuleError('An account with that email already exists. Log in instead.', 409);
+  if (studentNumberTaken(studentNumber)) throw new RuleError('That student number is already registered. Log in instead.', 409);
+  signupLimiter.record(req.ip);
+  const guest = isPlainObject(req.body.guestData) && JSON.stringify(req.body.guestData).length < 1024 * 1024 ? req.body.guestData : {};
+  const account = {displayName: name, username: createUsername(email), email, studentNumber, year, createdAt: new Date().toISOString(), role: 'student', data: {...guest, year}};
+  if (method === 'google') account.signInMethod = 'google';
+  const created = auditEntry({email, name, role: 'student'}, 'user.create', {type: 'user', id: email, label: name}, null, {role: 'student', year, ...(method === 'google' ? {method} : {})});
+  const changes = [{key: ACCOUNTS, id: email, before: undefined, after: account}, {key: AUDIT, id: created.id, before: undefined, after: created}];
+  const promote = bootstrapAdminChanges(email, account);
+  if (promote.length) { changes[0].after = promote[0].after; changes.push(promote[1]); }
+  commit(changes, extraSql);
+  startSession(req, res, email);
+  res.status(201).json({...stateFor(email), created: true});
+}
+
+/* Login check for the student number. Accounts made before it was required claim one now. */
+function studentNumberMatches(account, email, studentNumber) {
+  if (!account) return false;
+  return account.studentNumber ? studentNumberKey(account.studentNumber) === studentNumberKey(studentNumber) : !studentNumberTaken(studentNumber, email);
+}
+function finishLogin(req, res, email, studentNumber) {
+  const existing = accounts().get(email);
+  if (!existing.studentNumber) commit([{key: ACCOUNTS, id: email, before: existing, after: {...existing, studentNumber}}]);
+  commit(bootstrapAdminChanges(email, accounts().get(email)));
+  startSession(req, res, email);
+  res.json(stateFor(email));
+}
+
 app.get('/api/state', (req, res) => res.set('Cache-Control', 'no-store').json(stateFor(req.user?.email)));
 
 app.post('/api/auth/signup', route(async (req, res) => {
   const ip = req.ip;
   if (signupLimiter.tooMany(ip)) throw new RuleError('Too many new accounts from this network. Try again later.', 429);
   const name = String(req.body.name || '').trim(), email = String(req.body.email || '').trim().toLowerCase();
-  const password = String(req.body.password || ''), year = Number(req.body.year);
+  const password = String(req.body.password || ''), year = Number(req.body.year), studentNumber = String(req.body.studentNumber || '').trim();
   if (name.length < 2 || name.length > 70) throw new RuleError('Enter your name to create an account.', 400);
   if (!EMAIL.test(email)) throw new RuleError('Enter a valid email address.', 400);
+  checkStudentNumber(studentNumber);
+  if (studentNumberTaken(studentNumber)) throw new RuleError('That student number is already registered. Log in instead.', 409);
   if (![1, 2].includes(year)) throw new RuleError('Choose year 1 or year 2.', 400);
   if (password.length < 8 || password.length > 200) throw new RuleError('Choose a password with at least 8 characters.', 400);
   if (accounts().has(email) || sql.getCredential.get(email)) throw new RuleError('An account with that email already exists. Log in instead.', 409);
   const passwordHash = await hashPassword(password);
-  if (accounts().has(email)) throw new RuleError('An account with that email already exists. Log in instead.', 409);
-  signupLimiter.record(ip);
-  const guest = isPlainObject(req.body.guestData) && JSON.stringify(req.body.guestData).length < 1024 * 1024 ? req.body.guestData : {};
-  const account = {displayName: name, username: createUsername(email), email, year, createdAt: new Date().toISOString(), role: 'student', data: {...guest, year}};
-  const created = auditEntry({email, name, role: 'student'}, 'user.create', {type: 'user', id: email, label: name}, null, {role: 'student', year});
-  const changes = [{key: ACCOUNTS, id: email, before: undefined, after: account}, {key: AUDIT, id: created.id, before: undefined, after: created}];
-  const promote = bootstrapAdminChanges(email, account);
-  if (promote.length) { changes[0].after = promote[0].after; changes.push(promote[1]); }
-  commit(changes, () => sql.setCredential.run(email, passwordHash, new Date().toISOString()));
-  startSession(req, res, email);
-  res.status(201).json(stateFor(email));
+  createAccount(req, res, {name, email, studentNumber, year, method: 'password'}, () => sql.setCredential.run(email, passwordHash, new Date().toISOString()));
 }));
 
 app.post('/api/auth/login', route(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase(), password = String(req.body.password || '');
+  const studentNumber = String(req.body.studentNumber || '').trim();
+  checkStudentNumber(studentNumber);
   const limitKey = `${req.ip}|${email}`;
   if (loginLimiter.tooMany(limitKey)) throw new RuleError('Too many sign-in attempts. Wait 15 minutes and try again.', 429);
   const credential = sql.getCredential.get(email);
-  const ok = credential && accounts().has(email) ? await verifyPassword(password, credential.password_hash) : (await verifyAgainstDummy(password), false);
-  if (!ok) {
+  const existing = accounts().get(email);
+  const passwordOk = credential && existing ? await verifyPassword(password, credential.password_hash) : (await verifyAgainstDummy(password), false);
+  if (!passwordOk || !studentNumberMatches(existing, email, studentNumber)) {
     loginLimiter.record(limitKey);
-    throw new RuleError('That email and password don’t match. Try again.', 401);
+    throw new RuleError('That email, student number, and password don’t match. Try again.', 401);
   }
   loginLimiter.clear(limitKey);
-  commit(bootstrapAdminChanges(email, accounts().get(email)));
-  startSession(req, res, email);
-  res.json(stateFor(email));
+  finishLogin(req, res, email, studentNumber);
+}));
+
+/*
+ * Sign in with Google. The page sends Google's ID token; the verified Google email is the account.
+ * mode "signup" creates an account when none exists for that email; the student number is required either way.
+ */
+app.post('/api/auth/google', route(async (req, res) => {
+  const clientId = googleClientId();
+  if (!clientId) throw new RuleError('Google sign-in is not set up on this server.', 404);
+  const studentNumber = String(req.body.studentNumber || '').trim();
+  checkStudentNumber(studentNumber);
+  let claims;
+  try {
+    claims = await verifyGoogleIdToken(req.body.credential, clientId);
+  } catch (error) {
+    throw new RuleError('Google sign-in didn’t go through. Try again.', 401);
+  }
+  if (!claims.email || claims.email_verified !== true) throw new RuleError('Your Google account email isn’t verified yet.', 401);
+  const email = String(claims.email).trim().toLowerCase();
+  const limitKey = `${req.ip}|${email}`;
+  if (loginLimiter.tooMany(limitKey)) throw new RuleError('Too many sign-in attempts. Wait 15 minutes and try again.', 429);
+  const existing = accounts().get(email);
+
+  if (existing) {
+    if (!studentNumberMatches(existing, email, studentNumber)) {
+      loginLimiter.record(limitKey);
+      throw new RuleError('That student number doesn’t match this account. Try again.', 401);
+    }
+    loginLimiter.clear(limitKey);
+    return finishLogin(req, res, email, studentNumber);
+  }
+
+  if (req.body.mode !== 'signup') throw new RuleError('No EduPlay account uses this Google email yet. Choose Create account to sign up with Google.', 404);
+  if (signupLimiter.tooMany(req.ip)) throw new RuleError('Too many new accounts from this network. Try again later.', 429);
+  const year = Number(req.body.year);
+  if (![1, 2].includes(year)) throw new RuleError('Choose year 1 or year 2.', 400);
+  const name = String(claims.name || email.split('@')[0]).trim().slice(0, 70);
+  createAccount(req, res, {name: name.length >= 2 ? name : email.split('@')[0], email, studentNumber, year, method: 'google'});
 }));
 
 app.post('/api/auth/logout', route(async (req, res) => {
@@ -309,10 +389,14 @@ app.post('/api/account/password', requireUser, route(async (req, res) => {
   const email = req.user.email, current = String(req.body.currentPassword || ''), next = String(req.body.newPassword || '');
   if (next.length < 8 || next.length > 200) throw new RuleError('Choose a password with at least 8 characters.', 400);
   const credential = sql.getCredential.get(email);
-  if (!credential || !(await verifyPassword(current, credential.password_hash))) throw new RuleError('Your current password is not correct.', 400);
+  // Accounts created with Google have no password yet; they may set one while signed in.
+  if (credential && !(await verifyPassword(current, credential.password_hash))) throw new RuleError('Your current password is not correct.', 400);
   const passwordHash = await hashPassword(next);
   const entry = auditEntry(actorFor(email), 'user.password_change', {type: 'user', id: email, label: accounts().get(email)?.displayName || email});
-  commit([{key: AUDIT, id: entry.id, before: undefined, after: entry}], () => {
+  const changes = [{key: AUDIT, id: entry.id, before: undefined, after: entry}];
+  const account = accounts().get(email);
+  if (account?.signInMethod === 'google') { const after = {...account}; delete after.signInMethod; changes.push({key: ACCOUNTS, id: email, before: account, after}); }
+  commit(changes, () => {
     sql.setCredential.run(email, passwordHash, new Date().toISOString());
     sql.deleteOtherSessions.run(email, req.tokenHash);
   });
@@ -395,7 +479,7 @@ function sendIndex(req, res) {
   const html = fs.readFileSync(INDEX, 'utf8');
   const boot = JSON.stringify(stateFor(req.user?.email)).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   if (!html.includes(BOOT_MARKER)) return res.status(500).send('index.html is missing the backend.js script tag.');
-  res.set('Cache-Control', 'no-store').type('html').send(html.replace(BOOT_MARKER, `<script>window.EDUPLAY_BOOT=${boot};</script>${BOOT_MARKER}`));
+  res.set('Cache-Control', 'no-store').type('html').send(html.replace(BOOT_MARKER, `<script>window.EDUPLAY_BOOT=${boot};window.EDUPLAY_GOOGLE_CLIENT_ID=${JSON.stringify(googleClientId()).replace(/</g, '\\u003c')};</script>${BOOT_MARKER}`));
 }
 app.get(['/', '/index.html'], sendIndex);
 app.get(['/backend.js', '/eduplay-config.js'], (req, res) => res.set('Cache-Control', 'no-cache').sendFile(path.join(ROOT, req.path)));

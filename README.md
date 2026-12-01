@@ -21,6 +21,7 @@ npm start          # http://localhost:8000
 | `PORT` | `8000` | Port to listen on |
 | `EDUPLAY_DB` | `data/eduplay.db` | SQLite database file |
 | `EDUPLAY_ADMIN_EMAILS` | (none) | Comma-separated bootstrap admin emails, added to the list in `eduplay-config.js` |
+| `GOOGLE_CLIENT_ID` | (none) | Google OAuth Web client ID for “Sign in with Google”; overrides `googleClientId` in `eduplay-config.js` |
 | `TRUST_PROXY` | (off) | Set to `1` when running behind a proxy or host that terminates HTTPS (Render, Railway, nginx), so session cookies are marked Secure |
 
 **Without the server:** opening `index.html` directly or with Live Server still works, as the original browser-only prototype
@@ -37,7 +38,7 @@ eduplay_website/
 ├── index.html         All HTML, CSS (<style id="eduplay-…"> blocks), and JavaScript (one inline <script>)
 ├── eduplay-config.js  Site configuration (bootstrap admin emails); loaded before the app script
 ├── backend.js         Connects the page to the server (EduStore / EduBackend); falls back to localStorage
-├── server/            Node.js backend: index.js (routes), rules.js (permissions), stores.js, auth.js, db.js
+├── server/            Node.js backend: index.js (routes), rules.js (permissions), stores.js, auth.js, google.js, db.js
 ├── test/              API tests (npm test)
 ├── data/              SQLite database, created at runtime (not in git)
 ├── assets/            Supplied logos, mascot, and hardware images
@@ -102,6 +103,7 @@ Guests (not signed in) can read the public parts but can't change anything.
 ### Accounts and sessions
 
 - Sign-up, login, logout, password change, and account deletion go through `/api/auth/*` and `/api/account/*`.
+- Sign-up and login both require a student number (5–20 digits and dashes, compared on digits only). It is unique per account, can't be changed by the student, and is visible only to its owner and admins. Accounts created before this was required save the number entered at their next login.
 - Passwords are hashed with scrypt on the server and kept in a separate `credentials` table that is never sent to the browser.
 - Sessions use an HttpOnly, SameSite=Lax cookie (30 days). Only a SHA-256 of the token is stored. Changing your password
   signs out your other devices; deleting your account signs it out everywhere and removes its messages, rooms, battle
@@ -110,6 +112,25 @@ Guests (not signed in) can read the public parts but can't change anything.
 - API writes must be same-origin JSON requests, which blocks cross-site form posts.
 - The server only serves `index.html`, `backend.js`, `eduplay-config.js`, and `assets/`; server code, the database, and
   `.git` are never served.
+
+### Sign in with Google
+
+The Log in and Create account screens show a **Sign in with Google** button when the server has a Google client ID.
+It only appears when the site runs on the server (not when `index.html` is opened directly).
+
+1. In [Google Cloud Console](https://console.cloud.google.com/apis/credentials), create an **OAuth client ID** of type **Web application**.
+2. Under **Authorized JavaScript origins**, add every address the site is opened from, for example `http://localhost:8000`
+   and your deployed `https://…` address. (No redirect URI is needed; the button uses a popup.)
+3. Put the client ID in `eduplay-config.js` as `googleClientId`, or set `GOOGLE_CLIENT_ID`, and restart the server.
+
+How it works:
+
+- The page sends Google's ID token to `POST /api/auth/google`. `server/google.js` checks its signature against Google's
+  published keys, its issuer, audience (your client ID), expiry, and that the email is verified. The verified Google email is the account.
+- The student number is still required: students type it before clicking the Google button. Log in checks it against the account;
+  Create account also needs the year level and eligibility checkbox. The account name comes from the Google profile.
+- An existing password account can also use Google with the same email. An account created with Google has no password;
+  the student can set one from Account → password (the current password is not asked for in that case).
 
 ### Limitations
 

@@ -2,6 +2,8 @@
 import {test, before, after} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import crypto from 'node:crypto';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,11 +11,25 @@ import path from 'node:path';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eduplay-test-'));
 const PORT = 18000 + Math.floor(Math.random() * 1000);
 const BASE = `http://localhost:${PORT}`;
-let server;
+let server, certsServer;
+
+/* A stand-in for Google's signing keys, so the tests can mint ID tokens. */
+const GOOGLE_CLIENT = 'test-client.apps.googleusercontent.com';
+const {privateKey, publicKey} = crypto.generateKeyPairSync('rsa', {modulusLength: 2048});
+const otherKey = crypto.generateKeyPairSync('rsa', {modulusLength: 2048}).privateKey;
+function googleToken(claims, key = privateKey) {
+  const now = Math.floor(Date.now() / 1000);
+  const part = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const body = `${part({alg: 'RS256', kid: 'test-key', typ: 'JWT'})}.${part({iss: 'https://accounts.google.com', aud: GOOGLE_CLIENT, iat: now, exp: now + 3600, email_verified: true, ...claims})}`;
+  return `${body}.${crypto.sign('RSA-SHA256', Buffer.from(body), key).toString('base64url')}`;
+}
 
 before(async () => {
+  certsServer = http.createServer((req, res) => res.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({keys: [{...publicKey.export({format: 'jwk'}), kid: 'test-key', alg: 'RS256', use: 'sig'}]})));
+  await new Promise(resolve => certsServer.listen(0, resolve));
   server = spawn(process.execPath, ['server/index.js'], {
-    env: {...process.env, PORT: String(PORT), EDUPLAY_DB: path.join(dir, 'test.db'), EDUPLAY_ADMIN_EMAILS: 'admin@test.edu'},
+    env: {...process.env, PORT: String(PORT), EDUPLAY_DB: path.join(dir, 'test.db'), EDUPLAY_ADMIN_EMAILS: 'admin@test.edu',
+      GOOGLE_CLIENT_ID: GOOGLE_CLIENT, GOOGLE_CERTS_URL: `http://localhost:${certsServer.address().port}/certs`},
     stdio: ['ignore', 'pipe', 'inherit']
   });
   await new Promise((resolve, reject) => {
@@ -21,7 +37,7 @@ before(async () => {
     server.on('exit', code => reject(new Error(`server exited ${code}`)));
   });
 });
-after(() => { server.kill(); fs.rmSync(dir, {recursive: true, force: true}); });
+after(() => { server.kill(); certsServer.close(); fs.rmSync(dir, {recursive: true, force: true}); });
 
 /* A tiny browser: keeps its own session cookie. */
 function client() {
@@ -45,7 +61,9 @@ function client() {
     state: async () => (await call('GET', '/api/state')).body
   };
 }
-const signup = (c, email, name = 'Test User') => c.post('/api/auth/signup', {name, email, year: 1, password: 'password123', guestData: {xp: 5}});
+const NUMBERS = {'admin@test.edu': '03-2425-000001', 'alice@test.edu': '03-2425-000002', 'bob@test.edu': '03-2425-000003'};
+const signup = (c, email, name = 'Test User', studentNumber = NUMBERS[email] || '03-2425-999999') => c.post('/api/auth/signup', {name, email, studentNumber, year: 1, password: 'password123', guestData: {xp: 5}});
+const login = (c, email, password, studentNumber = NUMBERS[email]) => c.post('/api/auth/login', {email, studentNumber, password});
 
 const admin = client(), alice = client(), bob = client(), guest = client();
 
@@ -59,15 +77,63 @@ test('sign-up creates accounts, hides password data, and promotes the bootstrap 
   assert.equal(res.body.stores['eduplay-accounts']['admin@test.edu'].role, 'admin');
   assert.equal((await signup(bob, 'bob@test.edu', 'Bob')).status, 201);
   assert.equal((await signup(client(), 'alice@test.edu')).status, 409);
+  assert.equal((await signup(client(), 'carol@test.edu', 'Carol', '')).status, 400);
+  assert.equal((await signup(client(), 'carol@test.edu', 'Carol', 'abc-123')).status, 400);
+  assert.equal((await signup(client(), 'carol@test.edu', 'Carol', '0324-25000002')).status, 409);
+  assert.equal(res.body.stores['eduplay-accounts']['alice@test.edu'].studentNumber, '03-2425-000002');
+  assert.equal(res.body.stores['eduplay-accounts']['admin@test.edu'].studentNumber, undefined);
   assert.ok(!JSON.stringify(res.body).includes('scrypt'));
 });
 
-test('login checks the password', async () => {
+test('login checks the password and student number', async () => {
   const c = client();
-  assert.equal((await c.post('/api/auth/login', {email: 'alice@test.edu', password: 'wrong-password'})).status, 401);
-  const ok = await c.post('/api/auth/login', {email: 'alice@test.edu', password: 'password123'});
+  assert.equal((await login(c, 'alice@test.edu', 'wrong-password')).status, 401);
+  assert.equal((await login(c, 'alice@test.edu', 'password123', '03-2425-000003')).status, 401);
+  assert.equal((await c.post('/api/auth/login', {email: 'alice@test.edu', password: 'password123'})).status, 400);
+  const ok = await login(c, 'alice@test.edu', 'password123');
   assert.equal(ok.status, 200);
   assert.equal((await c.state()).email, 'alice@test.edu');
+});
+
+test('Google sign-in verifies the token and still requires the student number', async () => {
+  const google = (c, body) => c.post('/api/auth/google', body);
+  const dana = client(), token = googleToken({email: 'Dana@Test.edu', name: 'Dana Cruz', sub: '1'});
+  // No account yet: log in is refused, sign-up creates one with Google's name and no password.
+  assert.equal((await google(dana, {credential: token, studentNumber: '03-2425-000010', mode: 'login'})).status, 404);
+  assert.equal((await google(dana, {credential: token, studentNumber: '', mode: 'signup', year: 2})).status, 400);
+  assert.equal((await google(dana, {credential: token, studentNumber: '03-2425-000002', mode: 'signup', year: 2})).status, 409);
+  const created = await google(dana, {credential: token, studentNumber: '03-2425-000010', mode: 'signup', year: 2});
+  assert.equal(created.status, 201);
+  assert.equal(created.body.created, true);
+  const account = created.body.stores['eduplay-accounts']['dana@test.edu'];
+  assert.equal(account.displayName, 'Dana Cruz');
+  assert.equal(account.studentNumber, '03-2425-000010');
+  assert.equal(account.year, 2);
+  assert.equal((await login(client(), 'dana@test.edu', 'anything-at-all', '03-2425-000010')).status, 401);
+
+  // Logging in again with Google needs the matching student number.
+  assert.equal((await google(client(), {credential: token, studentNumber: '03-2425-000011'})).status, 401);
+  const again = client();
+  assert.equal((await google(again, {credential: token, studentNumber: '032425000010'})).status, 200);
+  assert.equal((await again.state()).email, 'dana@test.edu');
+
+  // A Google-only account can set its first password, then log in with it.
+  assert.equal((await again.post('/api/account/password', {currentPassword: '', newPassword: 'danapass123'})).status, 200);
+  assert.equal((await again.state()).stores['eduplay-accounts']['dana@test.edu'].signInMethod, undefined);
+  assert.equal((await again.post('/api/account/password', {currentPassword: '', newPassword: 'another-pass'})).status, 400);
+  assert.equal((await login(client(), 'dana@test.edu', 'danapass123', '03-2425-000010')).status, 200);
+
+  // Existing password accounts can use Google with the same email.
+  assert.equal((await google(client(), {credential: googleToken({email: 'bob@test.edu'}), studentNumber: '03-2425-000003'})).status, 200);
+
+  // Bad tokens are refused.
+  const refused = async (claims, key) => (await google(client(), {credential: googleToken(claims, key), studentNumber: '03-2425-000010'})).status;
+  assert.equal(await refused({email: 'dana@test.edu'}, otherKey), 401);
+  assert.equal(await refused({email: 'dana@test.edu', aud: 'someone-else'}), 401);
+  assert.equal(await refused({email: 'dana@test.edu', iss: 'https://evil.example'}), 401);
+  assert.equal(await refused({email: 'dana@test.edu', exp: Math.floor(Date.now() / 1000) - 3600}), 401);
+  assert.equal(await refused({email: 'dana@test.edu', email_verified: false}), 401);
+  assert.equal((await google(client(), {credential: 'not-a-token', studentNumber: '03-2425-000010'})).status, 401);
 });
 
 test('a student can edit their own profile but not their role or someone else', async () => {
@@ -81,6 +147,7 @@ test('a student can edit their own profile but not their role or someone else', 
   const selfPromote = await alice.sync({'eduplay-accounts': {'alice@test.edu': {b: updated, v: {...updated, role: 'admin'}}}});
   assert.equal(selfPromote.status, 403);
   assert.equal(selfPromote.body.stores['eduplay-accounts']['alice@test.edu'].role, 'student');
+  assert.equal((await alice.sync({'eduplay-accounts': {'alice@test.edu': {b: updated, v: {...updated, studentNumber: '99999'}}}})).status, 403);
 
   const bobAccount = accounts['bob@test.edu'];
   assert.equal((await alice.sync({'eduplay-accounts': {'bob@test.edu': {b: bobAccount, v: {...bobAccount, displayName: 'Hacked'}}}})).status, 403);
@@ -183,12 +250,12 @@ test('guests cannot change shared data', async () => {
 
 test('password change signs other sessions out', async () => {
   const other = client();
-  await other.post('/api/auth/login', {email: 'bob@test.edu', password: 'password123'});
+  await login(other, 'bob@test.edu', 'password123');
   assert.equal((await bob.post('/api/account/password', {currentPassword: 'nope-nope', newPassword: 'newpassword1'})).status, 400);
   assert.equal((await bob.post('/api/account/password', {currentPassword: 'password123', newPassword: 'newpassword1'})).status, 200);
   assert.equal((await other.state()).email, null);
   assert.equal((await bob.state()).email, 'bob@test.edu');
-  assert.equal((await client().post('/api/auth/login', {email: 'bob@test.edu', password: 'newpassword1'})).status, 200);
+  assert.equal((await login(client(), 'bob@test.edu', 'newpassword1')).status, 200);
 });
 
 test('deleting an account removes its data everywhere', async () => {
@@ -196,7 +263,7 @@ test('deleting an account removes its data everywhere', async () => {
   const state = await alice.state();
   assert.ok(!state.stores['eduplay-accounts']['bob@test.edu']);
   assert.equal(state.stores['eduplay-direct-messages'].length, 0);
-  assert.equal((await client().post('/api/auth/login', {email: 'bob@test.edu', password: 'newpassword1'})).status, 401);
+  assert.equal((await login(client(), 'bob@test.edu', 'newpassword1')).status, 401);
 });
 
 test('cross-site and non-JSON writes are refused', async () => {

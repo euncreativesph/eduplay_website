@@ -117,6 +117,7 @@ export function viewEntry(key, id, entry, viewer) {
       const out = {...entry}, publicStats = entry.settings?.publicStats !== false;
       out.settings = {publicStats};
       delete out.favorites;
+      delete out.studentNumber;
       if ((entry.blocked || []).includes(me)) out.blocked = [me]; else delete out.blocked;
       if (!publicStats) delete out.data;
       else if (isPlainObject(entry.data)) { out.data = {...entry.data}; delete out.data.customQuestions; }
