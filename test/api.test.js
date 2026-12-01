@@ -12,6 +12,16 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eduplay-test-'));
 const PORT = 18000 + Math.floor(Math.random() * 1000);
 const BASE = `http://localhost:${PORT}`;
 let server, certsServer;
+const serverEnv = () => ({...process.env, EDUPLAY_DB: path.join(dir, 'test.db'), EDUPLAY_ADMIN_EMAILS: 'admin@test.edu',
+  GOOGLE_CLIENT_ID: GOOGLE_CLIENT, GOOGLE_CERTS_URL: `http://localhost:${certsServer.address().port}/certs`});
+async function startServer(port) {
+  const child = spawn(process.execPath, ['server/index.js'], {env: {...serverEnv(), PORT: String(port)}, stdio: ['ignore', 'pipe', 'inherit']});
+  await new Promise((resolve, reject) => {
+    child.stdout.on('data', chunk => { if (String(chunk).includes('running')) resolve(); });
+    child.on('exit', code => reject(new Error(`server exited ${code}`)));
+  });
+  return child;
+}
 
 /* A stand-in for Google's signing keys, so the tests can mint ID tokens. */
 const GOOGLE_CLIENT = 'test-client.apps.googleusercontent.com';
@@ -27,23 +37,15 @@ function googleToken(claims, key = privateKey) {
 before(async () => {
   certsServer = http.createServer((req, res) => res.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({keys: [{...publicKey.export({format: 'jwk'}), kid: 'test-key', alg: 'RS256', use: 'sig'}]})));
   await new Promise(resolve => certsServer.listen(0, resolve));
-  server = spawn(process.execPath, ['server/index.js'], {
-    env: {...process.env, PORT: String(PORT), EDUPLAY_DB: path.join(dir, 'test.db'), EDUPLAY_ADMIN_EMAILS: 'admin@test.edu',
-      GOOGLE_CLIENT_ID: GOOGLE_CLIENT, GOOGLE_CERTS_URL: `http://localhost:${certsServer.address().port}/certs`},
-    stdio: ['ignore', 'pipe', 'inherit']
-  });
-  await new Promise((resolve, reject) => {
-    server.stdout.on('data', chunk => { if (String(chunk).includes('running')) resolve(); });
-    server.on('exit', code => reject(new Error(`server exited ${code}`)));
-  });
+  server = await startServer(PORT);
 });
 after(() => { server.kill(); certsServer.close(); fs.rmSync(dir, {recursive: true, force: true}); });
 
 /* A tiny browser: keeps its own session cookie. */
-function client() {
+function client(base = BASE) {
   let cookie = '';
   async function call(method, url, body) {
-    const response = await fetch(BASE + url, {
+    const response = await fetch(base + url, {
       method,
       headers: {...(body ? {'Content-Type': 'application/json'} : {}), ...(cookie ? {cookie} : {})},
       body: body ? JSON.stringify(body) : undefined
@@ -280,5 +282,64 @@ test('the site is served with boot data, and private files are not', async () =>
   assert.equal((await fetch(BASE + '/assets/ccs-logo.png')).status, 200);
   for (const file of ['/server/index.js', '/data/eduplay.db', '/package.json', '/.git/config', '/README.md']) {
     assert.equal((await fetch(BASE + file)).status, 404, file);
+  }
+});
+
+test('/api/changes reports what changed since a seq, as each viewer may see it', async () => {
+  const carol = client(), dave = client();
+  assert.equal((await signup(carol, 'carol@test.edu', 'Carol', '03-2425-000020')).status, 201);
+  assert.equal((await signup(dave, 'dave@test.edu', 'Dave', '03-2425-000021')).status, 201);
+  const start = await carol.state();
+  const changes = (c, since = start.seq, role = 'student') => c.get(`/api/changes?since=${since}&role=${role}`);
+
+  const quiet = await changes(carol);
+  assert.deepEqual(quiet.body, {email: 'carol@test.edu', seq: start.seq});
+
+  const message = {id: 'message-poll', from: 'dave@test.edu', to: 'carol@test.edu', text: 'Hi Carol', sentAt: '', status: 'pending', readBy: ['dave@test.edu']};
+  assert.equal((await dave.sync({'eduplay-direct-messages': {'message-poll': {b: null, v: message}}})).status, 200);
+  const moved = await changes(carol);
+  assert.ok(moved.body.seq > start.seq);
+  assert.equal(moved.body.patch['eduplay-direct-messages']['message-poll'].text, 'Hi Carol');
+  assert.equal((await changes(guest, start.seq, '')).body.patch['eduplay-direct-messages']['message-poll'], null);
+
+  // Deletions show up as null.
+  const presence = {id: 'tab-1', email: 'dave@test.edu', lastSeen: Date.now()};
+  assert.equal((await dave.sync({'eduplay-battle-presence': {'tab-1': {b: null, v: presence}}})).status, 200);
+  const mid = (await changes(carol)).body.seq;
+  const saved = (await dave.state()).stores['eduplay-battle-presence']['tab-1'];
+  assert.equal((await dave.sync({'eduplay-battle-presence': {'tab-1': {b: saved, v: null}}})).status, 200);
+  assert.deepEqual((await changes(carol, mid)).body.patch['eduplay-battle-presence'], {'tab-1': null});
+
+  // A role mismatch or an unusable seq gets the full state.
+  for (const res of [await changes(carol, start.seq, 'admin'), await changes(carol, 'abc'), await changes(carol, 10 ** 12)]) {
+    assert.equal(res.body.full, true);
+    assert.ok(res.body.stores['eduplay-accounts']['carol@test.edu']);
+  }
+  // Signed out elsewhere: the email comes back empty.
+  await carol.post('/api/auth/logout');
+  assert.equal((await changes(carol, start.seq, '')).body.email, null);
+});
+
+test('two server instances share one database without losing writes', async () => {
+  const PORT2 = PORT + 1000, second = await startServer(PORT2);
+  try {
+    const one = client(), two = client(`http://localhost:${PORT2}`);
+    assert.equal((await login(one, 'alice@test.edu', 'password123')).status, 200);
+    assert.equal((await login(two, 'alice@test.edu', 'password123')).status, 200);
+    const mine = (await one.state()).stores['eduplay-accounts']['alice@test.edu'];
+    // Twelve edits at once, split across both instances, each adding its own field.
+    const results = await Promise.all(Array.from({length: 12}, (_, i) => (i % 2 ? two : one).sync(
+      {'eduplay-accounts': {'alice@test.edu': {b: mine, v: {...mine, data: {...mine.data, [`k${i}`]: i}}}}})));
+    assert.deepEqual(results.map(r => r.status), Array(12).fill(200));
+    for (const c of [one, two]) {
+      const data = (await c.state()).stores['eduplay-accounts']['alice@test.edu'].data;
+      for (let i = 0; i < 12; i++) assert.equal(data[`k${i}`], i, `k${i}`);
+    }
+    // An account made on one instance can sign in on the other right away.
+    assert.equal((await signup(client(`http://localhost:${PORT2}`), 'erin@test.edu', 'Erin', '03-2425-000030')).status, 201);
+    assert.equal((await login(client(), 'erin@test.edu', 'password123', '03-2425-000030')).status, 200);
+    assert.equal((await signup(client(), 'erin2@test.edu', 'Erin', '03-2425-000030')).status, 409);
+  } finally {
+    second.kill();
   }
 });

@@ -2,11 +2,10 @@
   "name": "eduplay",
   "version": "1.0.0",
   "private": true,
-  "description": "EduPlay learning games with a Node + Express + SQLite backend",
+  "description": "EduPlay learning games with a Node + Express + libSQL (SQLite / Turso) backend",
   "type": "module",
-  "main": "server/index.js",
   "engines": {
-    "node": ">=22.13"
+    "node": ">=20"
   },
   "scripts": {
     "start": "node server/index.js",
@@ -14,6 +13,7 @@
     "test": "node --test test/"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
     "express": "^5.3.0"
   }
 }

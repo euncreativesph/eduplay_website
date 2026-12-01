@@ -1,0 +1,16 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/index.js": {
+      "includeFiles": "{index.html,eduplay-config.js}",
+      "maxDuration": 30
+    }
+  },
+  "routes": [
+    {"src": "^/(?:index\\.html)?$", "dest": "/api/index"},
+    {"src": "^/api/(?:.*)$", "dest": "/api/index"},
+    {"src": "^/(?:server|test|data|api|node_modules|\\.git)(?:/.*)?$", "status": 404},
+    {"src": "^/(?:package(?:-lock)?\\.json|README\\.md|vercel\\.json|\\.gitignore|\\.vercelignore)$", "status": 404},
+    {"handle": "filesystem"}
+  ]
+}

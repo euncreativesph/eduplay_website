@@ -3450,7 +3450,7 @@ new MutationObserver(mutations => {
 }).observe(document.body, {childList: true, subtree: true, characterData: true});
 iconize(document.body);
 
-publishBattlePresence();setInterval(()=>publishBattlePresence(),15000);window.addEventListener('pagehide',()=>{publishBattlePresence();const presence=readStorage('eduplay-battle-presence',{});delete presence[battleSessionId];EduStore.setItem('eduplay-battle-presence',JSON.stringify(presence))});render();if(battleInviteCode&&currentEmail)openBattleInviteLink();
+publishBattlePresence();setInterval(()=>{if(!document.hidden)publishBattlePresence()},15000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)publishBattlePresence()});window.addEventListener('pagehide',()=>{publishBattlePresence();const presence=readStorage('eduplay-battle-presence',{});delete presence[battleSessionId];EduStore.setItem('eduplay-battle-presence',JSON.stringify(presence))});render();if(battleInviteCode&&currentEmail)openBattleInviteLink();
 </script>
 </body>
 </html>
